@@ -43,7 +43,7 @@ default = 150
 [[option]]
 name = "ffmpeg"
 type = "path"
-description = "The ffmpeg program, if it isn't on your PATH; without it, clips stay as larger WAV files"
+description = "The ffmpeg program, if it isn't on your PATH; without it, clips stay as larger WAV files and download only as .wav"
 
 [[option]]
 name = "dir"
