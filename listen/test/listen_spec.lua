@@ -146,6 +146,69 @@ describe("listen", function()
     assert.equals(#listen().text(clip), listen().loaded.timed)
   end)
 
+  -- Saves the clip from the library as format through riptide's downloads:
+  -- the saved file's path and the page's report.
+  local function save(clip, format)
+    local into = os.tmpname()
+    os.remove(into)
+    os.execute("mkdir -p '" .. into .. "'")
+    rt.set("downloads.location.prompt", false)
+    rt.set("downloads.location.directory", into)
+    listen().saved, listen().shown = nil, nil
+    run("listen-library")
+    wait_until(function() return listen().shown ~= nil end, 8000)
+    local pages = listen().pages
+    -- The download can finish before the page says it's saved.
+    local finished
+    local on = rt.on("download_finished", function(e) finished = e end)
+    listen().download(clip.id, format, pages[#pages], clip.id .. "." .. format)
+    wait_until(function() return listen().saved ~= nil end, 8000)
+    if listen().saved.error then
+      rt.off(on)
+      return nil, listen().saved
+    end
+    wait_until(function() return finished ~= nil end, 8000)
+    rt.off(on)
+    assert.equals("done", finished.state)
+    return finished.path, listen().saved
+  end
+
+  local function read(path)
+    local f = assert(io.open(path, "rb"))
+    local data = f:read("a")
+    f:close()
+    return data
+  end
+
+  it("downloads a clip as it is without ffmpeg", function()
+    local clip = make_clip()
+    local path, saved = save(clip, "wav")
+    assert.equals("Life in the tide pools.wav", saved.name)
+    assert.matches("/Life in the tide pools%.wav$", path)
+    assert.equals(read(listen().dir() .. "/" .. clip.file), read(path))
+    local _, failed = save(clip, "mp3")
+    assert.equals("saving as .mp3 needs ffmpeg", failed.error)
+  end)
+
+  it("converts a clip to .mp3 with ffmpeg, tagged with its title", function()
+    local clip = make_clip()
+    with({ ffmpeg = bin .. "fake-ffmpeg" })
+    local path, saved = save(clip, "mp3")
+    assert.equals("Life in the tide pools.mp3", saved.name)
+    assert.matches("%.mp3$", path)
+    local args = read(bin .. ".ffmpeg-ran")
+    assert.matches("\nlibmp3lame\n", args)
+    assert.matches("\ntitle=Life in the tide pools\n", args)
+    -- The converted copy is gone once it's handed over.
+    assert.falsy(io.open(listen().dir() .. "/" .. clip.id .. ".save.mp3", "rb"))
+  end)
+
+  it("names saved files after the title", function()
+    assert.equals("A_B C.mp3", listen().filename({ id = "x", title = "A_B: C?" }, "mp3"))
+    assert.equals("clip x.ogg", listen().filename({ id = "x", title = "../" }, "ogg"))
+    assert.equals(string.rep("é", 100) .. ".mp3", listen().filename({ id = "x", title = string.rep("é", 120) }, "mp3"))
+  end)
+
   it("deletes a clip and its file", function()
     local clip = make_clip()
     local path = listen().dir() .. "/" .. clip.file

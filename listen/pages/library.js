@@ -1,6 +1,7 @@
 // The clips the plugin saved. Playing one asks the plugin for its bytes, which
 // come in parts, and plays them from a blob: URL beside their text, following
-// along paragraph by paragraph.
+// along paragraph by paragraph. Saving one gets its bytes the same way, as a
+// download.
 "use strict";
 
 const send = (name, data) => rt.send(name, JSON.stringify(data ?? {}));
@@ -9,6 +10,13 @@ const audio = $("audio");
 
 let clips = [];
 let pending = [];
+// What clips can be saved as; without ffmpeg, each only as it is.
+let formats = null;
+// Clips whose Download shows the formats, and saves under way: key → text.
+const choosing = new Set();
+const saving = new Map();
+// Files arriving to save: key → { name, mime, parts, chunks }.
+const files = new Map();
 let playing = null;
 let url = null;
 let ready = true;
@@ -50,6 +58,7 @@ function row(clip) {
       remove.textContent = "Delete";
     }, 3000);
   });
+  const actions = el("div", { className: "actions" }, play, ...save(clip), remove);
   const source = el("a", { href: clip.url, textContent: clip.site || clip.url });
   source.addEventListener("click", (e) => {
     e.preventDefault();
@@ -61,11 +70,77 @@ function row(clip) {
   return el(
     "li",
     { className: clip.id === playing ? "clip current" : "clip" },
-    el("div", { className: "actions" }, play, remove),
+    actions,
     el("h2", { textContent: clip.title }),
     el("p", { className: "meta" }, source, ` · ${clip.mode === "summary" ? "summary · " : ""}${when(clip.created)} · ${duration(clip.seconds)}`),
     summary,
   );
+}
+
+const HINTS = { mp3: "Plays anywhere", ogg: "Smallest", wav: "As it was made" };
+
+function download(clip, format) {
+  const key = `${clip.id}.${format}`;
+  choosing.delete(clip.id);
+  saving.set(key, `Saving .${format}…`);
+  render();
+  send("download", { id: clip.id, format, key });
+}
+
+// Download, or a button for each format once it's clicked.
+function save(clip) {
+  const list = formats || [clip.file.split(".").pop()];
+  const busy = list.map((f) => saving.get(`${clip.id}.${f}`)).find(Boolean);
+  if (busy) return [el("button", { className: "download", textContent: busy, disabled: true })];
+  if (list.length === 1 || !choosing.has(clip.id)) {
+    const button = el("button", { className: "download", textContent: "Download", title: list.map((f) => `.${f}`).join(" or ") });
+    button.addEventListener("click", () => {
+      if (list.length === 1) return download(clip, list[0]);
+      choosing.add(clip.id);
+      render();
+      setTimeout(() => {
+        if (choosing.delete(clip.id)) render();
+      }, 5000);
+    });
+    return [button];
+  }
+  return list.map((format) => {
+    const button = el("button", { className: "download format", textContent: `.${format}`, title: HINTS[format] || "" });
+    button.addEventListener("click", () => download(clip, format));
+    return button;
+  });
+}
+
+function file(data) {
+  if (data.error) {
+    saving.set(data.id, data.error);
+    render();
+    setTimeout(() => {
+      saving.delete(data.id);
+      render();
+    }, 5000);
+    return send("saved", { key: data.id, error: data.error });
+  }
+  files.set(data.id, { name: data.name, mime: data.mime, parts: data.parts, chunks: [] });
+}
+
+function filePart(data) {
+  const f = files.get(data.id);
+  if (!f) return;
+  f.chunks[data.index - 1] = Uint8Array.from(atob(data.data), (c) => c.charCodeAt(0));
+  if (f.chunks.filter(Boolean).length < f.parts) return;
+  files.delete(data.id);
+  const blob = new Blob(f.chunks, { type: f.mime });
+  const href = URL.createObjectURL(blob);
+  const a = el("a", { href, download: f.name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  // The download reads the blob after the click returns.
+  setTimeout(() => URL.revokeObjectURL(href), 60000);
+  saving.delete(data.id);
+  render();
+  send("saved", { key: data.id, name: f.name, size: blob.size });
 }
 
 function empty() {
@@ -265,6 +340,7 @@ addEventListener("rtmessage", (e) => {
     // An empty Lua table arrives as {}, not [].
     clips = Array.isArray(data.clips) ? data.clips : [];
     pending = Array.isArray(data.pending) ? data.pending : [];
+    formats = Array.isArray(data.formats) ? data.formats : null;
     render();
   } else if (name === "play") {
     const clip = clips.find((c) => c.id === data.id);
@@ -275,6 +351,10 @@ addEventListener("rtmessage", (e) => {
     play(data);
   } else if (name === "audio_part") {
     part(data);
+  } else if (name === "file") {
+    file(data);
+  } else if (name === "file_part") {
+    filePart(data);
   }
 });
 

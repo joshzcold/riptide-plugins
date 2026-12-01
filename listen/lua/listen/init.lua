@@ -84,8 +84,13 @@ local function find(id)
   end
 end
 
+-- What the library lists; without ffmpeg, clips are saved only as they are.
+local function listing()
+  return { clips = M.clips(), pending = M.pending, formats = M.program("ffmpeg") and { "mp3", "ogg" } or nil }
+end
+
 local function refresh()
-  local payload = { clips = M.clips(), pending = M.pending }
+  local payload = listing()
   for _, page in ipairs(libraries) do pcall(page.send, page, "clips", payload) end
 end
 
@@ -115,6 +120,7 @@ local function program(name)
   if given and given ~= "" then return rt.which(given) end
   return locate(name)
 end
+M.program = program
 
 local function exists(path)
   local f = path and path ~= "" and io.open(path, "rb")
@@ -579,26 +585,98 @@ end
 -- run into the 2-second limit; a multiple of 3 bytes base64-encodes alone.
 local PART = 3 * 262144
 
-function M.play(id, page)
-  local clip = find(id)
-  local path = clip and (M.dir() .. "/" .. clip.file)
+local function size_of(path)
   local f = path and io.open(path, "rb")
-  if not f then return page:send("audio", { id = id, error = "this clip's file is gone" }) end
+  if not f then return nil end
   local size = f:seek("end")
   f:close()
-  local parts = math.max(1, math.ceil(size / PART))
-  local mime = clip.file:match("%.ogg$") and "audio/ogg" or "audio/wav"
-  page:send("audio", { id = id, mime = mime, parts = parts, paragraphs = M.text(clip) })
+  return size
+end
+
+-- Sends path to the page as name messages { key, index, data }, one part a
+-- callback; done() once they're sent or the page is gone.
+local function send_parts(page, name, key, path, done)
+  local parts = math.max(1, math.ceil((size_of(path) or 0) / PART))
   local function send(i)
     local fh = io.open(path, "rb")
-    if not fh then return end
+    if not fh then return done and done() end
     fh:seek("set", (i - 1) * PART)
     local data = fh:read(PART) or ""
     fh:close()
-    if not pcall(page.send, page, "audio_part", { id = id, index = i, data = M.base64(data) }) then return end
-    if i < parts then rt.defer(0, function() send(i + 1) end) end
+    if not pcall(page.send, page, name, { id = key, index = i, data = M.base64(data) }) then return done and done() end
+    if i < parts then return rt.defer(0, function() send(i + 1) end) end
+    if done then done() end
   end
   rt.defer(0, function() send(1) end)
+  return parts
+end
+
+-- What clips are saved as: mp3 plays anywhere, ogg (Opus) is the smallest.
+M.FORMATS = {
+  mp3 = { mime = "audio/mpeg", codec = { "-c:a", "libmp3lame", "-b:a", "64k", "-id3v2_version", "3" } },
+  ogg = { mime = "audio/ogg", codec = { "-c:a", "libopus", "-b:a", "32k" } },
+  wav = { mime = "audio/wav" },
+}
+
+local function extension(file) return file:match("%.(%w+)$") end
+
+-- A file name from the clip's title, without characters some systems forbid.
+function M.filename(clip, ext)
+  local name = trim((clip.title or ""):gsub('[%c/\\:*?"<>|]', " "):gsub("%s+", " "))
+  if utf8.len(name) and utf8.len(name) > 100 then name = trim(name:sub(1, utf8.offset(name, 101) - 1)) end
+  name = name:gsub("^%.+", "")
+  if name == "" then name = "clip " .. clip.id end
+  return name .. "." .. ext
+end
+
+function M.play(id, page)
+  local clip = find(id)
+  local path = clip and (M.dir() .. "/" .. clip.file)
+  if not size_of(path) then return page:send("audio", { id = id, error = "this clip's file is gone" }) end
+  local mime = M.FORMATS[extension(clip.file)].mime
+  page:send("audio", { id = id, mime = mime, parts = math.max(1, math.ceil(size_of(path) / PART)), paragraphs = M.text(clip) })
+  send_parts(page, "audio_part", id, path)
+end
+
+-- Hands the page the clip as format (mp3, ogg or wav) to save, as a "file"
+-- message and its parts; ffmpeg converts it and tags it with the title and site.
+function M.download(id, format, page, key)
+  key = key or id
+  local function fail(err) pcall(page.send, page, "file", { id = key, error = err }) end
+  local clip = find(id)
+  local fmt = M.FORMATS[format]
+  if not clip or not fmt then return fail("can't save that") end
+  local src = M.dir() .. "/" .. clip.file
+  if not size_of(src) then return fail("this clip's file is gone") end
+  local name = M.filename(clip, format)
+  local function hand(path, done)
+    local parts = math.max(1, math.ceil(size_of(path) / PART))
+    if not pcall(page.send, page, "file", { id = key, mime = fmt.mime, parts = parts, name = name }) then
+      return done and done()
+    end
+    send_parts(page, "file_part", key, path, done)
+  end
+  local ffmpeg = program("ffmpeg")
+  if not ffmpeg then
+    if format ~= extension(clip.file) then return fail("saving as ." .. format .. " needs ffmpeg") end
+    return hand(src)
+  end
+  if not fmt.codec then return fail("can't save as ." .. format) end
+  local out = M.dir() .. "/" .. id .. ".save." .. format
+  local argv = { ffmpeg, "-y", "-loglevel", "error", "-i", src, "-vn", "-map_metadata", "-1",
+    "-metadata", "title=" .. (clip.title or ""), "-metadata", "artist=" .. (clip.site or ""),
+    "-metadata", "comment=" .. (clip.url or "") }
+  -- An .ogg clip saved as .ogg keeps its audio as it is.
+  local codec = format == extension(clip.file) and { "-c:a", "copy" } or fmt.codec
+  for _, arg in ipairs(codec) do table.insert(argv, arg) end
+  table.insert(argv, out)
+  rt.spawn(argv, function(r)
+    if r.error or r.code ~= 0 or not size_of(out) then
+      os.remove(out)
+      return fail("ffmpeg couldn't make the ." .. format .. ": " .. trim(r.error or r.stderr):match("[^\n]*$"))
+    end
+    hand(out, function() os.remove(out) end)
+  end)
 end
 
 function M.delete(id)
@@ -617,7 +695,7 @@ function M.library()
     path = "index.html",
     on_message = function(name, data, page)
       if name == "ready" then
-        page:send("clips", { clips = M.clips(), pending = M.pending })
+        page:send("clips", listing())
         M.check(function(status) pcall(page.send, page, "status", status) end)
       elseif name == "setup" then
         M.act(data.action, data)
@@ -627,6 +705,10 @@ function M.library()
         M.play(data.id, page)
       elseif name == "delete" then
         M.delete(data.id)
+      elseif name == "download" then
+        M.download(data.id, data.format, page, data.key)
+      elseif name == "saved" then
+        M.saved = data
       elseif name == "open" and type(data.url) == "string" and data.url:match("^https?://") then
         rt.open(data.url, "tab")
       elseif name == "shown" then

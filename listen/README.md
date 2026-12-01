@@ -14,10 +14,10 @@ got (paragraph 7 of 24, about 1:20 left) and says when the clip is ready. Articl
 longer than about an hour of speech are cut there.
 
 `:listen-library` lists your clips, newest first, to play (at 0.75× to 2×),
-filter, open the page it came from, or delete. While one plays, its text shows
-under the player with the paragraph being read marked and scrolled into view;
-click a paragraph to jump to it. Scrolling the text yourself pauses following
-for a few seconds.
+filter, open the page it came from, download, or delete. While one plays, its
+text shows under the player with the paragraph being read marked and scrolled
+into view; click a paragraph to jump to it. Scrolling the text yourself pauses
+following for a few seconds.
 
 Nothing leaves your computer: Kokoro reads on your CPU, summaries are written
 by Ollama on `localhost`, and the clips are saved in `~/.local/share/riptide/listen` (or the `dir`
@@ -73,6 +73,18 @@ rt.pack.add({ "https://github.com/joshzcold/riptide-plugins", subdir = "listen",
 With [ffmpeg](https://ffmpeg.org) installed, clips are compressed to `.ogg`,
 about a tenth the size of the `.wav` Kokoro writes. `:pack-health` checks for
 Kokoro and ffmpeg too.
+
+**Download** saves a clip, named after the article and tagged with its title
+and site, through riptide's downloads, so it asks where to save it as other
+downloads do. With ffmpeg, pick the format:
+
+- **`.mp3`** plays anywhere: phones, car stereos, chat apps and email. About
+  0.5 MB a minute.
+- **`.ogg`** (Opus) is the smallest, about half the size of the `.mp3`, and
+  sounds as good; most players and Android open it, but older iPhones and
+  some apps don't.
+
+Without ffmpeg, a clip downloads as the `.wav` it was saved as.
 
 It brings [reader](../reader), for Readability. It asks to read the pages you
 use it on, to run curl, uv and ffmpeg, and to read and delete the clips it
